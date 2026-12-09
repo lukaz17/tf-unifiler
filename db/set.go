@@ -18,6 +18,7 @@ package db
 
 import (
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 type Set struct {
@@ -86,21 +87,20 @@ func (ctx *DbContext) findSetsByNames(names []string) ([]*Set, error) {
 }
 
 func (ctx *DbContext) writeSets(newSets []*Set, _ []*Set) error {
-	tx := ctx.db.Begin()
-	for _, set := range newSets {
-		if set.ID == uuid.Nil {
-			var err error
-			set.ID, err = uuid.NewRandom()
-			if err != nil {
-				return err
+	return ctx.inTransaction(func(tx *gorm.DB) error {
+		for _, set := range newSets {
+			if set.ID == uuid.Nil {
+				var err error
+				set.ID, err = uuid.NewRandom()
+				if err != nil {
+					return err
+				}
+			}
+			result := tx.Create(set)
+			if result.Error != nil {
+				return result.Error
 			}
 		}
-		result := tx.Create(set)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
-		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }

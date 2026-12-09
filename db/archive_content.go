@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tforce-io/tf-golib/opx/slicext"
+	"gorm.io/gorm"
 )
 
 type ArchiveContent struct {
@@ -92,16 +93,15 @@ func (ctx *DbContext) findArchiveContentsByHashIDs(hashIDs []Bytes32) ([]*Archiv
 }
 
 func (ctx *DbContext) writeArchiveContents(newArchiveContents []*ArchiveContent, _ []*ArchiveContent) error {
-	tx := ctx.db.Begin()
-	for _, ac := range newArchiveContents {
-		result := tx.Create(ac)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+	return ctx.inTransaction(func(tx *gorm.DB) error {
+		for _, ac := range newArchiveContents {
+			result := tx.Create(ac)
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }
 
 func areEqualArchiveContents(x, y *ArchiveContent) bool {

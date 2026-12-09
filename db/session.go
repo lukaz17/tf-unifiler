@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // Session groups changes in other tables for easier tracking and monitoring.
@@ -150,21 +151,20 @@ func (c *DbContext) findSessionsByIDs(ids uuid.UUIDs) ([]*Session, error) {
 
 // Insert new Sessions and update old Sessions in one transaction.
 func (c *DbContext) writeSessions(newSessions []*Session, _ []*Session) error {
-	tx := c.db.Begin()
-	for _, session := range newSessions {
-		if session.ID == uuid.Nil {
-			var err error
-			session.ID, err = uuid.NewV7()
-			if err != nil {
-				return err
+	return c.inTransaction(func(tx *gorm.DB) error {
+		for _, session := range newSessions {
+			if session.ID == uuid.Nil {
+				var err error
+				session.ID, err = uuid.NewV7()
+				if err != nil {
+					return err
+				}
+			}
+			result := tx.Create(session)
+			if result.Error != nil {
+				return result.Error
 			}
 		}
-		result := tx.Create(session)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
-		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }

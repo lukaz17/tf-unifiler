@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tforceaio/tf-unifiler/core"
+	"gorm.io/gorm"
 )
 
 // Hash represents a set of hashes for a particular file along with basic metadata.
@@ -180,42 +181,40 @@ func (c *DbContext) findHashesBySha256s(hashes []string) ([]*Hash, error) {
 
 // Insert new Hashes and update old Hashes in one transaction.
 func (c *DbContext) writeHashes(newHashes []*Hash, changedHashes []*Hash) error {
-	tx := c.db.Begin()
-	for _, hash := range newHashes {
-		if hash.ID == (Bytes32{}) {
-			b, err := hex.DecodeString(hash.Sha256)
-			if err != nil {
-				return err
+	return c.inTransaction(func(tx *gorm.DB) error {
+		for _, hash := range newHashes {
+			if hash.ID == (Bytes32{}) {
+				b, err := hex.DecodeString(hash.Sha256)
+				if err != nil {
+					return err
+				}
+				copy(hash.ID[:], b)
 			}
-			copy(hash.ID[:], b)
+			result := tx.Create(hash)
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-		result := tx.Create(hash)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+		for _, hash := range changedHashes {
+			result := tx.Model(&Hash{}).
+				Where("id = ?", hash.ID).
+				Updates(map[string]interface{}{
+					"md5":         hash.Md5,
+					"sha1":        hash.Sha1,
+					"sha256":      hash.Sha256,
+					"sha512":      hash.Sha512,
+					"crc32":       hash.Crc32,
+					"size":        hash.Size,
+					"description": hash.Description,
+					"is_ignored":  hash.IsIgnored,
+					"session_id":  hash.SessionID,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	for _, hash := range changedHashes {
-		result := tx.Model(&Hash{}).
-			Where("id = ?", hash.ID).
-			Updates(map[string]interface{}{
-				"md5":         hash.Md5,
-				"sha1":        hash.Sha1,
-				"sha256":      hash.Sha256,
-				"sha512":      hash.Sha512,
-				"crc32":       hash.Crc32,
-				"size":        hash.Size,
-				"description": hash.Description,
-				"is_ignored":  hash.IsIgnored,
-				"session_id":  hash.SessionID,
-			})
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
-		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }
 
 // Update is_ignored flag of Hashes identified by their SHA-256s.

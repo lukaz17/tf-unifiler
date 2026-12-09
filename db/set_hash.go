@@ -19,6 +19,7 @@ package db
 import (
 	"github.com/google/uuid"
 	"github.com/tforce-io/tf-golib/opx/slicext"
+	"gorm.io/gorm"
 )
 
 type SetHash struct {
@@ -81,16 +82,15 @@ func (ctx *DbContext) findSetHashesBySetIDs(hashes uuid.UUIDs) ([]*SetHash, erro
 }
 
 func (ctx *DbContext) writeSetHashes(newSetHashes []*SetHash, _ []*SetHash) error {
-	tx := ctx.db.Begin()
-	for _, setHash := range newSetHashes {
-		result := tx.Create(setHash)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+	return ctx.inTransaction(func(tx *gorm.DB) error {
+		for _, setHash := range newSetHashes {
+			result := tx.Create(setHash)
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }
 
 func areEqualSetHashes(x, y *SetHash) bool {

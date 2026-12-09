@@ -18,6 +18,7 @@ package db
 
 import (
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 type Archive struct {
@@ -86,21 +87,20 @@ func (ctx *DbContext) findArchivesByNames(names []string) ([]*Archive, error) {
 }
 
 func (ctx *DbContext) writeArchives(newArchives []*Archive, _ []*Archive) error {
-	tx := ctx.db.Begin()
-	for _, archive := range newArchives {
-		if archive.ID == uuid.Nil {
-			var err error
-			archive.ID, err = uuid.NewRandom()
-			if err != nil {
-				return err
+	return ctx.inTransaction(func(tx *gorm.DB) error {
+		for _, archive := range newArchives {
+			if archive.ID == uuid.Nil {
+				var err error
+				archive.ID, err = uuid.NewRandom()
+				if err != nil {
+					return err
+				}
+			}
+			result := tx.Create(archive)
+			if result.Error != nil {
+				return result.Error
 			}
 		}
-		result := tx.Create(archive)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
-		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }

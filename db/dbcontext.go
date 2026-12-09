@@ -16,7 +16,10 @@
 package db
 
 import (
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"path/filepath"
 
 	"github.com/glebarez/sqlite"
@@ -107,7 +110,37 @@ func (c *DbContext) Truncate(model interface{}) {
 	c.db.Where("1 = 1").Delete(model)
 }
 
+// Run write in a transaction on a connection of its own: commit it if write returns nil, roll it back if write returns an error or panics.
+// The connection of a failed transaction is closed instead of going back to the pool, because SQLite keeps a transaction open when its commit fails with SQLITE_BUSY.
+func (c *DbContext) inTransaction(write func(tx *gorm.DB) error) error {
+	return c.db.Connection(func(conn *gorm.DB) error {
+		err := conn.Transaction(write)
+		if err == nil {
+			return nil
+		}
+		if discardErr := discardConnection(conn); discardErr != nil {
+			return errors.Join(err, discardErr)
+		}
+		return err
+	})
+}
+
 // Determine if the error is record not found. Specifically for Gorm.
 func (c *DbContext) isEmptyResultError(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+// Close the connection that gorm's Connection pinned for conn instead of returning it to the pool.
+// Closing it rolls back any transaction SQLite left open on it.
+func discardConnection(conn *gorm.DB) error {
+	sqlConn, ok := conn.Statement.ConnPool.(*sql.Conn)
+	if !ok {
+		return fmt.Errorf("discarding connection: unexpected connection type %T", conn.Statement.ConnPool)
+	}
+	// database/sql closes a connection released with driver.ErrBadConn instead of reusing it.
+	err := sqlConn.Raw(func(interface{}) error { return driver.ErrBadConn })
+	if errors.Is(err, driver.ErrBadConn) {
+		return nil
+	}
+	return err
 }

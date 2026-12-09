@@ -19,6 +19,7 @@ package db
 import (
 	"github.com/google/uuid"
 	"github.com/tforce-io/tf-golib/opx/slicext"
+	"gorm.io/gorm"
 )
 
 type Mapping struct {
@@ -93,38 +94,36 @@ func (ctx *DbContext) findMappingsBySha256s(hashes []string) ([]*Mapping, error)
 }
 
 func (ctx *DbContext) writeMappings(newMappings []*Mapping, changedMappings []*Mapping) error {
-	tx := ctx.db.Begin()
-	for _, mapping := range newMappings {
-		if mapping.ID == uuid.Nil {
-			var err error
-			mapping.ID, err = uuid.NewRandom()
-			if err != nil {
-				return err
+	return ctx.inTransaction(func(tx *gorm.DB) error {
+		for _, mapping := range newMappings {
+			if mapping.ID == uuid.Nil {
+				var err error
+				mapping.ID, err = uuid.NewRandom()
+				if err != nil {
+					return err
+				}
+			}
+			result := tx.Create(mapping)
+			if result.Error != nil {
+				return result.Error
 			}
 		}
-		result := tx.Create(mapping)
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+		for _, mapping := range changedMappings {
+			result := tx.Model(&Mapping{}).
+				Where("id = ?", mapping.ID).
+				Updates(map[string]interface{}{
+					"hash_id":    mapping.HashID,
+					"directory":  mapping.Directory,
+					"name":       mapping.Name,
+					"extension":  mapping.Extension,
+					"session_id": mapping.SessionID,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	for _, mapping := range changedMappings {
-		result := tx.Model(&Mapping{}).
-			Where("id = ?", mapping.ID).
-			Updates(map[string]interface{}{
-				"hash_id":    mapping.HashID,
-				"directory":  mapping.Directory,
-				"name":       mapping.Name,
-				"extension":  mapping.Extension,
-				"session_id": mapping.SessionID,
-			})
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
-		}
-	}
-	tx.Commit()
-	return nil
+		return nil
+	})
 }
 
 func areEqualMappings(x, y *Mapping) bool {
