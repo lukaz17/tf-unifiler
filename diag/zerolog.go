@@ -124,7 +124,7 @@ func resolveLevel(cfg *config.RootConfig) zerolog.Level {
 		return zerolog.InfoLevel
 	}
 	level, err := zerolog.ParseLevel(cfg.Logger.Level)
-	if err != nil {
+	if err != nil || level == zerolog.NoLevel { // ParseLevel maps "" to NoLevel without error, and as the global level it drops every event.
 		return zerolog.InfoLevel
 	}
 	return level
