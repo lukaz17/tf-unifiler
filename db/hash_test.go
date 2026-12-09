@@ -17,6 +17,8 @@ package db
 
 import (
 	"encoding/hex"
+	"errors"
+	"maps"
 	"testing"
 
 	"github.com/google/uuid"
@@ -101,6 +103,123 @@ func TestSaveHashes(t *testing.T) {
 			t.Errorf("oversize size truncated. expected %v actual %v", oversizeHash.Size, saved.Size)
 		}
 	})
+}
+
+func TestSetIgnoredBySha256sPersistsFlags(t *testing.T) {
+	curl, gcc, git, golang := ignoreFlagSha256s()
+	tests := []struct {
+		name    string
+		ignore  []string
+		approve []string
+		want    map[string]bool
+	}{
+		{"ignores_listed_hashes", []string{curl}, nil, map[string]bool{curl: true, gcc: true, git: false, golang: true}},
+		{"approves_listed_hashes", nil, []string{gcc}, map[string]bool{curl: false, gcc: false, git: false, golang: true}},
+		{"ignores_and_approves_in_one_call", []string{curl}, []string{gcc}, map[string]bool{curl: true, gcc: false, git: false, golang: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := openDBWithoutBusyWait(t)
+			seedIgnoreFlagHashes(t, ctx)
+
+			err := ctx.setIgnoredBySha256s(tt.ignore, tt.approve)
+
+			if err != nil {
+				t.Fatalf("setIgnoredBySha256s returned %v, want nil", err)
+			}
+			if got := ignoredFlags(t, ctx); !maps.Equal(got, tt.want) {
+				t.Errorf("is_ignored flags after setIgnoredBySha256s: got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSetIgnoredBySha256sReleasesConnection(t *testing.T) {
+	curl, gcc, _, _ := ignoreFlagSha256s()
+	ctx, _ := openDBWithoutBusyWait(t)
+	seedIgnoreFlagHashes(t, ctx)
+
+	if err := ctx.setIgnoredBySha256s([]string{curl}, []string{gcc}); err != nil {
+		t.Fatalf("setIgnoredBySha256s returned %v, want nil", err)
+	}
+
+	sqlDB, err := ctx.db.DB()
+	if err != nil {
+		t.Fatalf("getting connection pool: %v", err)
+	}
+	if inUse := sqlDB.Stats().InUse; inUse != 0 {
+		t.Errorf("%d connections still in use after setIgnoredBySha256s returned, want 0", inUse)
+	}
+}
+
+func TestSetIgnoredBySha256sReturnsCommitError(t *testing.T) {
+	curl, gcc, _, _ := ignoreFlagSha256s()
+	ctx, dbFile := openDBWithoutBusyWait(t)
+	seedIgnoreFlagHashes(t, ctx)
+	holdReadLock(t, dbFile)
+
+	err := ctx.setIgnoredBySha256s([]string{curl}, []string{gcc})
+
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		t.Fatalf("setIgnoredBySha256s returned %v, want the SQLite error of the failed commit", err)
+	}
+	if sqliteErr.Code() != sqliteBusy {
+		t.Errorf("setIgnoredBySha256s returned SQLite code %d, want %d (SQLITE_BUSY)", sqliteErr.Code(), sqliteBusy)
+	}
+}
+
+func TestSetIgnoredBySha256sLeavesFlagsWhenCommitFails(t *testing.T) {
+	curl, gcc, git, golang := ignoreFlagSha256s()
+	ctx, dbFile := openDBWithoutBusyWait(t)
+	seedIgnoreFlagHashes(t, ctx)
+	release := holdReadLock(t, dbFile)
+	if err := ctx.setIgnoredBySha256s([]string{curl}, []string{gcc}); err == nil {
+		t.Fatalf("setIgnoredBySha256s succeeded while another connection held a read lock, want a failed commit")
+	}
+	release()
+
+	got := ignoredFlags(t, ctx)
+
+	want := map[string]bool{curl: false, gcc: true, git: false, golang: true}
+	if !maps.Equal(got, want) {
+		t.Errorf("is_ignored flags after the commit failed: got %v, want %v", got, want)
+	}
+}
+
+// Return the SHA-256s of the hashes seedIgnoreFlagHashes saves.
+func ignoreFlagSha256s() (curl, gcc, git, golang string) {
+	execs, _ := testingHashData()
+	return execs[0].Sha256, execs[1].Sha256, execs[2].Sha256, execs[3].Sha256
+}
+
+// Save the hashes of curl and git as not ignored, and those of gcc and go as ignored.
+func seedIgnoreFlagHashes(t *testing.T, ctx *DbContext) {
+	t.Helper()
+	execs, _ := testingHashData()
+	var hashes []*Hash
+	for i, f := range execs[0:4] {
+		hash := f.Hash()
+		hash.IsIgnored = i%2 == 1
+		hashes = append(hashes, hash)
+	}
+	if err := ctx.SaveHashes(hashes); err != nil {
+		t.Fatalf("seeding hashes: %v", err)
+	}
+}
+
+// Return the is_ignored flag of every Hash in the database, keyed by SHA-256.
+func ignoredFlags(t *testing.T, ctx *DbContext) map[string]bool {
+	t.Helper()
+	var hashes []*Hash
+	if err := ctx.db.Find(&hashes).Error; err != nil {
+		t.Fatalf("reading hashes: %v", err)
+	}
+	flags := map[string]bool{}
+	for _, hash := range hashes {
+		flags[hash.Sha256] = hash.IsIgnored
+	}
+	return flags
 }
 
 type testingHash struct {

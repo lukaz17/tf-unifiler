@@ -217,32 +217,31 @@ func (c *DbContext) writeHashes(newHashes []*Hash, changedHashes []*Hash) error 
 	})
 }
 
-// Update is_ignored flag of Hashes identified by their SHA-256s.
+// Update is_ignored flag of Hashes identified by their SHA-256s in one transaction.
 // hashesToIgnore will have is_ignored set to true.
 // hashesToApprove will have is_ignored set to false.
 func (c *DbContext) setIgnoredBySha256s(hashesToIgnore, hashesToApprove []string) error {
-	tx := c.db.Begin()
-	if len(hashesToIgnore) > 0 {
-		result := tx.Model(&Hash{}).
-			Where("sha256 IN ?", hashesToIgnore).
-			Updates(map[string]interface{}{
-				"is_ignored": true,
-			})
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+	return c.inTransaction(func(tx *gorm.DB) error {
+		if len(hashesToIgnore) > 0 {
+			result := tx.Model(&Hash{}).
+				Where("sha256 IN ?", hashesToIgnore).
+				Updates(map[string]interface{}{
+					"is_ignored": true,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	if len(hashesToApprove) > 0 {
-		result := tx.Model(&Hash{}).
-			Where("sha256 IN ?", hashesToApprove).
-			Updates(map[string]interface{}{
-				"is_ignored": false,
-			})
-		if result.Error != nil {
-			tx.Rollback()
-			return result.Error
+		if len(hashesToApprove) > 0 {
+			result := tx.Model(&Hash{}).
+				Where("sha256 IN ?", hashesToApprove).
+				Updates(map[string]interface{}{
+					"is_ignored": false,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
