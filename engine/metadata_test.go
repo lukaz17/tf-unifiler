@@ -207,7 +207,9 @@ func TestMetadataSaveIResults(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.group, func(t *testing.T) {
-			ctx.Reset()
+			if err := ctx.Reset(); err != nil {
+				t.Fatalf("resetting database: %v", err)
+			}
 
 			module := &MetadataModule{
 				logger: log.Logger,

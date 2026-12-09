@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/glebarez/sqlite"
 	"github.com/rs/zerolog"
@@ -29,6 +30,35 @@ import (
 )
 
 const SchemaVersion = 2
+
+// ResetError lists the tables Reset failed to truncate, in the order Reset tried them.
+type ResetError struct {
+	Failures []TruncateFailure
+}
+
+// Error reports each failed table on a line of its own.
+func (e *ResetError) Error() string {
+	lines := make([]string, len(e.Failures))
+	for i, failure := range e.Failures {
+		lines[i] = fmt.Sprintf("truncating %s: %v", failure.Table, failure.Err)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Unwrap lets errors.Is and errors.As reach the error of each table.
+func (e *ResetError) Unwrap() []error {
+	errs := make([]error, len(e.Failures))
+	for i, failure := range e.Failures {
+		errs[i] = failure.Err
+	}
+	return errs
+}
+
+// TruncateFailure is the error Truncate returned for one table.
+type TruncateFailure struct {
+	Table string
+	Err   error
+}
 
 // DbContext encapsulate all actions related to reading from and writing to database.
 type DbContext struct {
@@ -94,20 +124,26 @@ func (c *DbContext) Count(model interface{}, query, args interface{}) (int64, er
 	return count, result.Error
 }
 
-// Truncate all tables.
-func (c *DbContext) Reset() {
-	c.Truncate(&Archive{})
-	c.Truncate(&ArchiveContent{})
-	c.Truncate(&Hash{})
-	c.Truncate(&Mapping{})
-	c.Truncate(&Session{})
-	c.Truncate(&Set{})
-	c.Truncate(&SetHash{})
+// Truncate all tables, one at a time, going on past a table that fails.
+// Return a *ResetError listing the tables that failed, if any.
+func (c *DbContext) Reset() error {
+	var failures []TruncateFailure
+	for _, model := range []interface{}{&Archive{}, &ArchiveContent{}, &Hash{}, &Mapping{}, &Session{}, &Set{}, &SetHash{}} {
+		if err := c.Truncate(model); err != nil {
+			failures = append(failures, TruncateFailure{Table: c.tableName(model), Err: err})
+		}
+	}
+	if len(failures) > 0 {
+		return &ResetError{Failures: failures}
+	}
+	return nil
 }
 
-// Truncate specified table.
-func (c *DbContext) Truncate(model interface{}) {
-	c.db.Where("1 = 1").Delete(model)
+// Truncate specified table in one transaction.
+func (c *DbContext) Truncate(model interface{}) error {
+	return c.inTransaction(func(tx *gorm.DB) error {
+		return tx.Where("1 = 1").Delete(model).Error
+	})
 }
 
 // Run write in a transaction on a connection of its own: commit it if write returns nil, roll it back if write returns an error or panics.
@@ -128,6 +164,15 @@ func (c *DbContext) inTransaction(write func(tx *gorm.DB) error) error {
 // Determine if the error is record not found. Specifically for Gorm.
 func (c *DbContext) isEmptyResultError(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+// Return the name of the table of model, or its Go type if Gorm cannot parse it.
+func (c *DbContext) tableName(model interface{}) string {
+	stmt := &gorm.Statement{DB: c.db}
+	if err := stmt.Parse(model); err != nil {
+		return fmt.Sprintf("%T", model)
+	}
+	return stmt.Schema.Table
 }
 
 // Close the connection that gorm's Connection pinned for conn instead of returning it to the pool.

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -33,8 +34,12 @@ import (
 	"gorm.io/gorm"
 )
 
-// sqliteBusy is SQLite's SQLITE_BUSY result code: another connection holds a lock on the database file.
-const sqliteBusy = 5
+const (
+	// sqliteBusy is SQLite's SQLITE_BUSY result code: another connection holds a lock on the database file.
+	sqliteBusy = 5
+	// sqliteConstraintTrigger is SQLite's SQLITE_CONSTRAINT_TRIGGER extended result code: a trigger aborted the statement with RAISE.
+	sqliteConstraintTrigger = 1811
+)
 
 func TestOpen(t *testing.T) {
 	ctx := getTestDB("DbContext", "Open")
@@ -143,6 +148,255 @@ func TestSaveSucceedsAfterFailedCommit(t *testing.T) {
 				t.Errorf("save after the failed commit returned %v, want nil", err)
 			}
 		})
+	}
+}
+
+func TestTruncateDeletesAllRows(t *testing.T) {
+	for _, tt := range saveOneRecordCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := openDBWithoutBusyWait(t)
+			if err := tt.save(ctx); err != nil {
+				t.Fatalf("saving: %v", err)
+			}
+
+			err := ctx.Truncate(tt.model)
+
+			if err != nil {
+				t.Fatalf("Truncate returned %v, want nil", err)
+			}
+			count, err := ctx.Count(tt.model, nil, nil)
+			if err != nil {
+				t.Fatalf("counting rows: %v", err)
+			}
+			if count != 0 {
+				t.Errorf("found %d rows after Truncate, want 0", count)
+			}
+		})
+	}
+}
+
+func TestTruncateReturnsCommitError(t *testing.T) {
+	for _, tt := range saveOneRecordCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, dbFile := openDBWithoutBusyWait(t)
+			if err := tt.save(ctx); err != nil {
+				t.Fatalf("saving: %v", err)
+			}
+			holdReadLock(t, dbFile)
+
+			err := ctx.Truncate(tt.model)
+
+			var sqliteErr interface{ Code() int }
+			if !errors.As(err, &sqliteErr) {
+				t.Fatalf("Truncate returned %v, want the SQLite error of the failed commit", err)
+			}
+			if sqliteErr.Code() != sqliteBusy {
+				t.Errorf("Truncate returned SQLite code %d, want %d (SQLITE_BUSY)", sqliteErr.Code(), sqliteBusy)
+			}
+		})
+	}
+}
+
+func TestTruncateKeepsRowsWhenCommitFails(t *testing.T) {
+	for _, tt := range saveOneRecordCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, dbFile := openDBWithoutBusyWait(t)
+			if err := tt.save(ctx); err != nil {
+				t.Fatalf("saving: %v", err)
+			}
+			release := holdReadLock(t, dbFile)
+			if err := ctx.Truncate(tt.model); err == nil {
+				t.Fatalf("Truncate succeeded while another connection held a read lock, want a failed commit")
+			}
+			release()
+
+			count, err := ctx.Count(tt.model, nil, nil)
+
+			if err != nil {
+				t.Fatalf("counting rows: %v", err)
+			}
+			if count != 1 {
+				t.Errorf("found %d rows after the commit failed, want 1", count)
+			}
+		})
+	}
+}
+
+func TestTruncateSucceedsAfterFailedCommit(t *testing.T) {
+	for _, tt := range saveOneRecordCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, dbFile := openDBWithoutBusyWait(t)
+			if err := tt.save(ctx); err != nil {
+				t.Fatalf("saving: %v", err)
+			}
+			release := holdReadLock(t, dbFile)
+			if err := ctx.Truncate(tt.model); err == nil {
+				t.Fatalf("Truncate succeeded while another connection held a read lock, want a failed commit")
+			}
+			release()
+
+			err := ctx.Truncate(tt.model)
+
+			if err != nil {
+				t.Errorf("Truncate after the failed commit returned %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestResetDeletesAllRows(t *testing.T) {
+	ctx, _ := openDBWithoutBusyWait(t)
+	saveOneRecordPerTable(t, ctx)
+
+	err := ctx.Reset()
+
+	if err != nil {
+		t.Fatalf("Reset returned %v, want nil", err)
+	}
+	for _, tt := range saveOneRecordCases() {
+		count, err := ctx.Count(tt.model, nil, nil)
+		if err != nil {
+			t.Fatalf("counting rows of %T: %v", tt.model, err)
+		}
+		if count != 0 {
+			t.Errorf("found %d rows of %T after Reset, want 0", count, tt.model)
+		}
+	}
+}
+
+func TestResetReturnsCommitError(t *testing.T) {
+	ctx, dbFile := openDBWithoutBusyWait(t)
+	saveOneRecordPerTable(t, ctx)
+	holdReadLock(t, dbFile)
+
+	err := ctx.Reset()
+
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		t.Fatalf("Reset returned %v, want the SQLite error of the failed commit", err)
+	}
+	if sqliteErr.Code() != sqliteBusy {
+		t.Errorf("Reset returned SQLite code %d, want %d (SQLITE_BUSY)", sqliteErr.Code(), sqliteBusy)
+	}
+}
+
+func TestResetTruncatesOtherTablesWhenOneFails(t *testing.T) {
+	ctx, _ := openDBWithoutBusyWait(t)
+	saveOneRecordPerTable(t, ctx)
+	blockDeletes(t, ctx, "hashes")
+
+	err := ctx.Reset()
+
+	if err == nil {
+		t.Fatalf("Reset succeeded while deletes from hashes were blocked, want an error")
+	}
+	for _, tt := range saveOneRecordCases() {
+		if _, isHash := tt.model.(*Hash); isHash {
+			continue
+		}
+		count, err := ctx.Count(tt.model, nil, nil)
+		if err != nil {
+			t.Fatalf("counting rows of %T: %v", tt.model, err)
+		}
+		if count != 0 {
+			t.Errorf("found %d rows of %T after Reset, want 0", count, tt.model)
+		}
+	}
+}
+
+func TestResetReportsTheFailedTable(t *testing.T) {
+	ctx, _ := openDBWithoutBusyWait(t)
+	saveOneRecordPerTable(t, ctx)
+	blockDeletes(t, ctx, "hashes")
+
+	err := ctx.Reset()
+
+	var resetErr *ResetError
+	if !errors.As(err, &resetErr) {
+		t.Fatalf("Reset returned %v, want a *ResetError", err)
+	}
+	if len(resetErr.Failures) != 1 {
+		t.Fatalf("ResetError lists %d failures, want 1: %v", len(resetErr.Failures), resetErr)
+	}
+	failure := resetErr.Failures[0]
+	if failure.Table != "hashes" {
+		t.Errorf("ResetError lists table %q, want %q", failure.Table, "hashes")
+	}
+	var sqliteErr interface{ Code() int }
+	if !errors.As(failure.Err, &sqliteErr) {
+		t.Fatalf("failure of hashes holds %v, want the SQLite error of the blocked delete", failure.Err)
+	}
+	if sqliteErr.Code() != sqliteConstraintTrigger {
+		t.Errorf("failure of hashes holds SQLite code %d, want %d (SQLITE_CONSTRAINT_TRIGGER)", sqliteErr.Code(), sqliteConstraintTrigger)
+	}
+}
+
+func TestResetReportsEveryFailedTable(t *testing.T) {
+	ctx, dbFile := openDBWithoutBusyWait(t)
+	saveOneRecordPerTable(t, ctx)
+	holdReadLock(t, dbFile)
+
+	err := ctx.Reset()
+
+	var resetErr *ResetError
+	if !errors.As(err, &resetErr) {
+		t.Fatalf("Reset returned %v, want a *ResetError", err)
+	}
+	var tables []string
+	for _, failure := range resetErr.Failures {
+		tables = append(tables, failure.Table)
+	}
+	want := []string{"archives", "archive_contents", "hashes", "mappings", "sessions", "sets", "set_hashes"}
+	if !slices.Equal(tables, want) {
+		t.Errorf("ResetError lists tables %v, want %v", tables, want)
+	}
+}
+
+func TestResetErrorNamesEachFailedTable(t *testing.T) {
+	resetErr := &ResetError{Failures: []TruncateFailure{
+		{Table: "hashes", Err: errors.New("database is locked")},
+		{Table: "sets", Err: errors.New("disk I/O error")},
+	}}
+
+	message := resetErr.Error()
+
+	want := "truncating hashes: database is locked\ntruncating sets: disk I/O error"
+	if message != want {
+		t.Errorf("ResetError message is %q, want %q", message, want)
+	}
+}
+
+func TestResetErrorUnwrapsEachTableError(t *testing.T) {
+	errHashes := errors.New("database is locked")
+	errSets := errors.New("disk I/O error")
+	resetErr := &ResetError{Failures: []TruncateFailure{
+		{Table: "hashes", Err: errHashes},
+		{Table: "sets", Err: errSets},
+	}}
+
+	for _, cause := range []error{errHashes, errSets} {
+		if !errors.Is(resetErr, cause) {
+			t.Errorf("errors.Is(ResetError, %q) is false, want true", cause)
+		}
+	}
+}
+
+// Make every delete from table fail with SQLITE_CONSTRAINT_TRIGGER.
+func blockDeletes(t *testing.T, ctx *DbContext, table string) {
+	t.Helper()
+	trigger := fmt.Sprintf("CREATE TRIGGER block_deletes_%[1]s BEFORE DELETE ON %[1]s BEGIN SELECT RAISE(ABORT, 'deletes blocked'); END", table)
+	if err := ctx.db.Exec(trigger).Error; err != nil {
+		t.Fatalf("blocking deletes from %s: %v", table, err)
+	}
+}
+
+// Save one record in each table, through the cases of saveOneRecordCases.
+func saveOneRecordPerTable(t *testing.T, ctx *DbContext) {
+	t.Helper()
+	for _, tt := range saveOneRecordCases() {
+		if err := tt.save(ctx); err != nil {
+			t.Fatalf("saving through %s: %v", tt.name, err)
+		}
 	}
 }
 
